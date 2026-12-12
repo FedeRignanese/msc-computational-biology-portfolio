@@ -1,0 +1,37 @@
+# raw / large bioinformatics data
+*.bam
+*.bai
+*.sam
+*.cram
+*.fastq*
+*.fq*
+*.fa
+*.fna
+*.fasta
+*.fai
+*.dict
+*.vcf
+*.vcf.gz
+*.tbi
+*.idx
+*.pileup
+*.gds
+*.mtx
+*.mtx.gz
+*.h5
+*.h5ad
+*.rds
+*.RData
+.RData
+.Rhistory
+.Rproj.user/
+*.zip
+*.tar*
+data/raw/
+# python / notebooks
+__pycache__/
+.ipynb_checkpoints/
+checkpoints/
+runs/
+# OS
+.DS_Store

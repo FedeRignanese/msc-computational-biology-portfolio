@@ -1,0 +1,5 @@
+Core genes	(90% <= strains <= 100%)	2147
+Soft core genes	(89% <= strains < 90%)	0
+Shell genes	(15% <= strains < 89%)	2165
+Cloud genes	(0% <= strains < 15%)	7354
+Total genes	(0% <= strains <= 100%)	11666

@@ -1,0 +1,640 @@
+---
+title: "Analysis of RNAseq data from lung cancer dataset"
+output: html_document
+date: '2022-05-25'
+---
+
+For this project it was chosen and analysed the **lung cancer dataset**, which consists of 100 total patients - 50 controls and 50 patients affected by lung cancer - and 57992 genes.
+All the necessary libraries and the Rdata file were uploaded; the Rdata file contains the following three data-frames: \
+**a) raw_counts_df** = raw RNA-seq counts \
+**b) c_anno_df** = samples' metadata, i.e. names and condition (Case and Control) \
+**c) r_ anno_df** = ENSEMBL genes ids, length of the genes and genes' symbols.
+
+For 32489 genes out of 57992 only the ensembl gene id was available.
+
+```{r Libraries & data loading, message=F, warning=F, prompt=T}
+library(tidyverse)
+library(dplyr)
+library(biomaRt)
+library(ggfortify)
+library(ggrepel)
+library(dendextend)
+# DEA
+library(edgeR)
+# Enrichment analysis
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(pathview)
+# Motifs analysis
+library(MotifDb)
+library(seqLogo)
+library(PWMEnrich)
+library(PWMEnrich.Hsapiens.background)
+# Network analysis
+library(igraph) 
+# setwd() removed: run from the project folder (paths below are relative)
+load("Lung_Cancer.RData")
+
+# genes having only ensembl id
+sum(is.na(r_anno_df$symbol))
+
+```
+
+
+As first step, the **protein coding genes** were extracted and both the raw_count_df and r_anno_df dataframes were updated. 
+The filtering was performed using the *hsapiens_gene_ensembl* dataset retrieved from the Ensembl database. The genes without any associated gene symbol and all but the protein coding genes were discarded, resulting in a total of **19617** retained protein coding genes
+
+```{r Protein coding genes, message=F, warning=F, prompt=T}
+ensembl <- useMart(biomart="ensembl",dataset="hsapiens_gene_ensembl")
+filters = listFilters(ensembl)
+attributes = listAttributes(ensembl)
+
+gene_annotations <- getBM(attributes = c("ensembl_gene_id", "gene_biotype"), 
+                          filters = c("ensembl_gene_id"),
+                          values = list(r_anno_df$gene_id), 
+                          mart = ensembl)
+
+r_anno_df$symbol<-as.character(r_anno_df$symbol)
+
+pc_genes <- gene_annotations$ensembl_gene_id[gene_annotations$gene_biotype=="protein_coding"]
+length(pc_genes)
+
+r_anno_df <- r_anno_df[r_anno_df$gene_id %in% pc_genes,]
+raw_counts_df <- raw_counts_df[rownames(raw_counts_df) %in% pc_genes,]
+
+raw_counts_df[1:5,1:5]
+print(dim(raw_counts_df)) # 19.617 x 100
+```
+
+# Quality Control
+As first quality control step, the **library size** distribution of each sample was checked and displayed in the form of a box-plot. 
+As we can see from the plot, the library size is quite different depending on the sample; this variability could bias the analysis and suggests the need for a normalization step, which was later performed.
+
+```{r Library size distribution, message=F, warning=F, prompt=T}
+size_df <- data.frame("sample"=colnames(raw_counts_df),
+                    "read_millions"=colSums(raw_counts_df)/1000000)
+
+ggplot(data=size_df,aes(sample,read_millions)) +
+   geom_bar(stat="identity",fill="darkgoldenrod",colour="darkgoldenrod", width=0.5, alpha=0.7) +
+   coord_flip() +
+   theme_bw()+
+   theme(axis.text.y = element_text(vjust = 0.5, hjust=1, size = 5))+
+  ggtitle("Samples' library size")
+
+```
+
+
+All genes with low signals - defined by a raw count smaller than 20 in at least 5 Cases or 5 Control samples - were filtered out, as they represent a source of bias.
+A total of **19306** genes were kept.
+
+```{r Low signal genes, message=F, warning=F, prompt=T}
+min_counts = 20
+min_samples = 5
+
+filter_idx <- apply(raw_counts_df,1,function(y) max(by(y, c_anno_df$condition, function(x) sum(x>=min_counts))))
+View(as.data.frame(filter_idx))
+
+filtered_counts <- raw_counts_df[filter_idx >= min_samples,]  # 19.306 x 100
+dim(filtered_counts)
+
+r_anno_filtered <- r_anno_df[r_anno_df$gene_id %in% rownames(filtered_counts),]
+dim(r_anno_filtered)
+```
+
+The following step was checking the distribution of gene counts - displayed in the form of a box-plot - even in this case to understand if a normalization step is needed before the differential expression analysis.
+
+```{r Gene counts distribution, message=F, warning=F, prompt=T}
+long_counts <- filtered_counts %>% 
+  pivot_longer(cols = 1:100,names_to = "sample", values_to = "read_counts")
+
+ggplot(data=long_counts,aes(sample,read_counts+1)) +
+   geom_boxplot(colour="black",fill="darkgoldenrod",alpha=0.5) +
+   theme_bw() +
+   scale_y_log10() + 
+   theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1, size = 5))+
+  ggtitle("Genes count distibution before normalization")
+
+```
+
+
+It can be clearly seen that the number of counts depends on the sample; in order to make all samples comparable, a normalization step is, then, needed.
+
+## Normalization
+
+As explained before, normalizing the data is necessary to remove the technical sources of bias and to make the samples comparable. 
+This step was performed using the trimmed mean of M-values method (using the *edgeR* package), which allows to normalize the data taking into account both the variability of the library size across the samples and the length of the genes.
+
+```{r Normalization, message=F, warning=F, prompt=T}
+edge_c <- DGEList(filtered_counts, group = c_anno_df$condition,
+                  samples = c_anno_df,
+                  genes = r_anno_filtered) 
+
+# Normalization (TMM method)
+edge_n <- calcNormFactors(edge_c, method="TMM")
+
+# display normalization factors (also accounting for library size)
+norm_factors <- mean(edge_n$samples$lib.size*edge_n$samples$norm.factors)/(edge_n$samples$lib.size*edge_n$samples$norm.factors)
+names(norm_factors) <- edge_n$samples$sample
+
+# create a cpm-rpkm table (normalized expression values)
+cpm_table <- as.data.frame(round(cpm(edge_n),2))
+cpm_table[1:5,1:5]
+```
+
+From the box-plots we can deduce that the normalization procedure correctly aligned the counts' distribution across all samples, making them comparable and allowing the differential gene expression analysis to take place.
+
+```{r Counts distribution after normalization, message=F, warning=F, prompt=T}
+long_cpm <- cpm_table %>% 
+  pivot_longer(cols = 1:100,names_to = "sample", values_to = "CPM")
+
+ggplot(data=long_cpm,aes(sample,CPM+1)) +
+   geom_boxplot(colour="black",fill="darkgoldenrod",alpha=0.5) +
+   theme_bw() +
+   scale_y_log10() + 
+   theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1, size = 5))+
+    ggtitle("Genes count distibution after normalization")
+
+```
+
+***
+
+# DGE analysis
+Even for the Differential Gene Expression analysis the *edgeR* package was used. 
+Up- and down-regulated genes were selected using: \
+* p-value <= 0.01 \
+* logFC > 1.5 for up-regulated genes and < (-1.5) for down-regulated genes \
+* logCPM > 1 \
+
+The analysis resulted in a total of: \
+* 1382 up-regulated genes \
+* 969 down-regulated genes \
+as we can see from the table shown below.
+
+```{r DGE analysis, message=F, warning=F}
+
+# Define the experimental design matrix
+design <- model.matrix(~0+group, data=edge_n$samples)
+colnames(design) <- levels(edge_n$samples$group)
+rownames(design) <- edge_n$samples$sample
+head(design)
+
+# Calculate dispersion and fit with edgeR (necessary for differential expression analysis)
+edge_d <- estimateDisp(edge_n,design) 
+edge_f <- glmQLFit(edge_d,design) 
+
+# definition of the contrast (conditions to be compared)
+contro <- makeContrasts("Case-Control", levels=design) 
+
+# fit the model with generalized linear models
+edge_t <- glmQLFTest(edge_f,contrast=contro)
+
+DEGs <- as.data.frame(topTags(edge_t, n=20000))
+
+dim(DEGs)
+
+DEGs$class <- "="
+DEGs$class[which(DEGs$logCPM > 1 & DEGs$logFC > 1.5 & DEGs$FDR < 0.01)] = "+"
+DEGs$class[which(DEGs$logCPM > 1 & DEGs$logFC < (-1.5) & DEGs$FDR < 0.01)] = "-"
+DEGs <- DEGs[order(DEGs$logFC,decreasing = T),]
+
+DEGs %>% 
+  count(class)
+```
+
+The up- and down- regulated genes were, then, displayed in the form of a **volcano plot** and a **heatmap**
+
+> Volcano plot
+
+```{r Volcano plot, message=F, warning=F, prompt=T}
+xlabel <- "log2 FC"
+ylabel <- "-log10 p-value"
+
+par(fig=c(0,1,0,1), mar=c(4,4,1,2), mgp=c(2, 0.75, 0))	
+plot(DEGs$logFC, -log10(DEGs$FDR),xlab=xlabel, ylab=ylabel, 
+     col=ifelse(DEGs$class=="=","grey70","olivedrab4"), pch=20, frame.plot=TRUE, cex=0.8, main="Volcano plot")
+abline(v=0,lty=2,col="grey20")
+
+```
+
+> Heatmap 
+
+```{r Heatmap, message=F, warning=F, prompt=T}
+cols <- c(rep("chartreuse4", 50), rep("burlywood3", 50)) 
+pal <- c("blue","white","red") 
+pal <- colorRampPalette(pal)(100)
+
+heatmap(as.matrix(cpm_table[which(rownames(cpm_table) %in% DEGs$gene_id[which(DEGs$class != "=")]),]),
+        ColSideColors = cols, cexCol = 0.5, margins = c(4,4), col = pal, cexRow = 0.2)
+```
+
+The volcano plot shows statistical significance (P value) versus the magnitude of change in the expression (fold change), enabling a quick visual identification of significantly differentially expressed genes, which may also be the most biologically significant ones.
+We can see the up- and down-regulated genes in green, on the right and on the left respectively. 
+
+The gene expression data were also displayed in the form of a heatmap, which shows up-regulated genes in red and down-regulated genes in blue. 
+
+***
+
+# Enrichment Analysis 
+
+To relate the found changes in gene expression to meaningful and significant biological functions, a functional enrichment analysis was performed (using the package *clusterProfiler*). 
+
+As first step, the ensembl database was used to map the ensembl gene ids of identified differentially expressed genes to entrez gene ids and official gene symbols; then all the **NAs** and the **duplicates** were removed, resulting in a total of **17376** genes.
+
+```{r Removal of NAs and duplicates, message=F, warning=F, prompt=T}
+
+### Use biomart to map Gene symbols, Entrez IDs and Ensembl gen IDs
+convert <- getBM(attributes=c("ensembl_gene_id","entrezgene_id","external_gene_name"),
+                 filters=c("ensembl_gene_id"), 
+                 values=DEGs$gene_id,
+                 mart = ensembl)
+
+DEGs <- merge(DEGs,convert,by.x="gene_id",by.y="ensembl_gene_id")
+#Remove rows with Nas
+DEGs <- DEGs[which(!is.na(DEGs$entrezgene_id)),]
+#Remove duplicates 
+DEGs <- DEGs[-which(duplicated(DEGs$entrezgene_id)),]
+
+```
+
+Leveraging different databases - i.e. KEGG and GO - it was possible to explore and study the **biological process, the molecular function and the biological pathways** the DE genes were involved in. The enrichment analysis was performed separately for up- and down-regulated genes.
+
+### Gene Ontology 
+
+```{r Gene Ontology, message=F, warning=F, prompt=T}
+upDEGs <- DEGs %>% filter(class == "+")  # 1260
+downDEGs <-  DEGs %>% filter(class == "-") # 897
+
+#Biological process
+up_BP <- enrichGO(gene = upDEGs$external_gene_name,
+                   OrgDb = org.Hs.eg.db,
+                   keyType = 'SYMBOL',
+                   ont = "BP",
+                   pAdjustMethod = "BH", #Benjamini (FDR)
+                   pvalueCutoff = 0.05,
+                   qvalueCutoff = 0.05)
+
+down_BP  <- enrichGO(gene = downDEGs$external_gene_name,
+                   OrgDb = org.Hs.eg.db,
+                   keyType = 'SYMBOL',
+                   ont = "BP",
+                   pAdjustMethod = "BH", #Benjamini (FDR)
+                   pvalueCutoff = 0.05,
+                   qvalueCutoff = 0.05)
+
+# Molecular function
+up_MF <- enrichGO(gene = upDEGs$external_gene_name,
+                   OrgDb = org.Hs.eg.db,
+                   keyType = 'SYMBOL',
+                   ont = "MF",
+                   pAdjustMethod = "BH", #Benjamini (FDR)
+                   pvalueCutoff = 0.05,
+                   qvalueCutoff = 0.05)
+
+down_MF <- enrichGO(gene = downDEGs$external_gene_name,
+                   OrgDb = org.Hs.eg.db,
+                   keyType = 'SYMBOL',
+                   ont = "MF",
+                   pAdjustMethod = "BH", #Benjamini (FDR)
+                   pvalueCutoff = 0.05,
+                   qvalueCutoff = 0.05)
+
+```
+
+
+For the up-regulated genes the most enriched biological processes mainly related - as we can see from the plot - to **cell cycle and division**. This was an expected result, as it is by now well established that the development and progression of cancer are usually linked to a series of changes in the activity of cell cycle regulators.
+
+```{r Biological Process up-regulated, message=F, warning=F, prompt=T}
+
+barplot(up_BP,showCategory=10, title = "Top 10 enriched BP terms - up-regulated genes")
+
+```
+
+The biological processes associated with down-regulated genes, instead, mainly related to angiogenesis and vasculature development. Angiogenesis, that is the formation of new blood vessels from existing vasculature, is fundamental in tumour growth, progression and metastasis (Folkman, 1992). However, the angiogenesis of lung cancer seems to utilize blood vessels in existence, rather than creating new vessels using signals from carcinogenesis; this may be the reason why this functions result to be down-regulated.
+
+```{r Biological Process down-regulated, message=F, warning=F, prompt=T}
+barplot(down_BP,showCategory=10, title = "Top 10 enriched BP terms - down-regulated genes")
+
+```
+
+With regards to molecular functions, it was found an upregulation of functions related to microtubule binding and development. Microtubules are highly dynamic structures made of α- and β-tubulin heterodimers; they are involved in cell movement, intracellular trafficking and mitosis. Importantly, changes in microtubule stability and the expression of different tubulin isotypes as well as altered post-translational modifications have been reported for a range of cancers (Parker, A. L., Kavallaris, M., & McCarroll, J.A., 2014). The results found seems to be meaningful, as it was also previously found a disregulation of the cell cycle.
+
+```{r Molecular Function up-regulated, message=F, warning=F, prompt=T}
+
+barplot(up_MF,showCategory=10, title = "Top 10 enriched MF terms - up-regulated genes")
+
+```
+
+
+The downregulated molecular functions, instead, mainly involve integrin binding. Integrins directly bind components of the extracellular matrix (ECM) and provide the traction necessary for cell motility and invasion. ECM remodelling is also controlled by integrins, which regulate the localization and activity of proteases (Desgrosellier, J. S., & Cheresh, D.A., 2010).
+
+Most studies have shown that upregulation/overexpression of integrins is closely associated with cancer metastasis. However, several studies reported that the role of integrins in different types of tumors and different stages of tumor development might be different, meaning that the role of integrins in tumors was complex (Chao-Yue Su et al, 2020). In fact, some kind of cancer shows a downregulation of this activity. Moreover, integrins are involved in the angiogenesis process, which was also found to be downregulated in this setting.
+
+```{r Molecular function down-regulated, message=F, warning=F, prompt=T}
+
+barplot(down_MF,showCategory=10, title = "Top 10 enriched MF terms - down-regulated genes")
+
+```
+
+
+### KEGG 
+
+The KEGG database was used to study the **enrichment of pathways**, even in this case separately for up- and down-regulated genes.
+
+```{r KEGG, message=F, warning=F, prompt=T}
+
+# up_kegg <- enrichKEGG(gene = upDEGs$entrezgene_id,
+#                    organism = 'human',
+#                    pvalueCutoff = 0.05,
+#                    qvalueCutoff = 0.05)
+# 
+# down_kegg <- enrichKEGG(gene = downDEGs$entrezgene_id,
+#                    organism = 'human',
+#                    pvalueCutoff = 0.05,
+#                    qvalueCutoff = 0.05)
+
+```
+
+* Up-regulated
+
+```{r KEGG up-regulated, message=F, warning=F, prompt=T}
+
+#up_kegg@result[1:10,c(2,6)]
+
+```
+
+
+The most altered pathway for up-regulated genes is the one related to **cell cycle**, as expected given the results obtained from the enrichment of biological processes terms. \
+Even the p53 (a tumor suppressor gene) pathway results to be dis-regulated. The p53 protein is also known as the "guardian of the genome", as it is essential for regulating DNA repair and cell division. It's well known that the alteration of the p53 pathway is related to cancer development and progression.
+
+
+* Down-regulated
+
+```{r KEGG down-regulated, message=F, warning=F, prompt=T}
+
+#down_kegg@result[1:10,c(2,6)]
+
+```
+
+
+
+# Pathway visualization
+
+The enriched pathway chosen for the network visualization among the upregulated genes was the one related to **cell cycle**.  
+
+```{r Cell cycle pathway visualization, message=F, warning=F, prompt=T}
+
+up_logFC <- upDEGs$logFC
+names(up_logFC) <- upDEGs$entrezgene_id
+
+# Cell cycle pathway 
+pathview(gene.data = up_logFC, 
+         pathway.id = "hsa04110", 
+         species = "human")
+knitr::include_graphics("hsa04110.pathview.png")
+
+```
+
+
+
+Cellular division is an ordered, tightly regulated process involving multiple checkpoints that assess extracellular growth signals, cell size and DNA integrity. Progression throughout the cell cycle is based on the activation of different CDK-cyclin complexes that prevent cells from entering into a new phase until they have successfully complete the previous one. Neoplastic lung cells develop the ability to bypass several of these checkpoints, and tumor cell proliferation is frequently associated with genetic or epigenetic alterations in key regulators of the cell cycle. (Eymin, B., & Gazzeri, S. ,2010). As we can see from the picture different CDKs and cyclins are altered; these results are in agreement with what is described in the literature.
+
+***
+
+# Motifs Analysis
+
+Transcription factors (TFs) are proteins with DNA binding activity that are involved in the regulation of transcription. Generally, TFs modulate gene expression by binding to gene promoter regions or to distal regions called enhancers. \
+Motif Enrichment Analysis seeks to determine which **DNA-binding transcription factors control the transcription of a set of genes** by detecting **enrichment of known binding motifs in the genes' regulatory regions**. 
+
+The following step in the analysis was the identification of which transcription factors have **enriched scores in the promoters** (it was selected a window of **500 nucleotides** upstream the gene) of all up-regulated genes previously found; the top 10 are shown in the table below.
+
+
+```{r Promoter Enriched Motifs, message=F, warning=F, prompt=T}
+
+# Find promoter DNA sequences for all up-regulated genes
+promoter_seq <- getSequence(id = upDEGs$gene_id, 
+                    type="ensembl_gene_id",
+                    seqType="gene_flank",
+                    upstream = 500,
+                    mart=ensembl) 
+
+rownames(promoter_seq) <- promoter_seq$ensembl_gene_id
+promoters_strings <- lapply(promoter_seq$gene_flank,function(x) DNAString(x))
+
+# Background model
+data(PWMLogn.hg19.MotifDb.Hsap)
+
+# Motifs Enrichment Analysis
+enriched_TFs <- motifEnrichment(promoters_strings, PWMLogn.hg19.MotifDb.Hsap, score = "affinity")
+
+# Results
+report = groupReport(enriched_TFs) # produce a report for all sequences taken together
+report
+
+# First top 10 enriched motifs in the promoters of the up-regulated genes
+plot(report[1:10,],fontsize=10,id.fontsize=10)
+
+```
+
+Some of them play an important role in cancer biology. 
+TFAP4 expression, for example, was found to be dis-regulated in samples of NSCLC (Non-Small Cells Lung Cancer) and was highly correlated to poor prognosis (Gong H, Han S, Yao H, Zhao H, Wang Y., 2014). \
+Another relevant TF is Nicotinamide Nucleotide Transhydrogenase (NNT), that is an integral protein of the inner mitochondrial membrane known to sustain mitochondrial antioxidant capacity through the generation of NADPH. It's expression is altered in various types of cancer; it was found that NNT expression significantly enhances tumor formation and aggressiveness in mouse models of lung tumor initiation and progression (Ward, Nathan P et al., 2020)
+
+
+The **NNT transcription factor** was selected and the **empirical distributions of scores** for its only PWM found in MotifDB was calculated; then, the distribution (log2) threshold cutoff at **99.75%** was determined, resulting in a value of **7.534868**. \
+The final step was the identification of up-regulated genes having **regions in their promoters with binding scores higher** than the computed threshold, indicating strong binding sites for the TF.
+
+```{r Score distribution for NTT, message=F, warning=F}
+
+# Search NNT's motifs
+mdb.human.NNT = subset(MotifDb, organism=='Hsapiens' & geneSymbol=="NNT")
+NNT_PWM = lapply(as.list(mdb.human.NNT),toPWM) 
+names(NNT_PWM) = sapply(names(NNT_PWM),function(x) strsplit(x,"-")[[1]][3])
+
+# Calculate the scores for the TFs in each sequence at each position
+raw_scores <- motifScores(promoters_strings, NNT_PWM, raw.scores = T)
+View(as.data.frame(raw_scores))
+# Plot the scores for the first promoter
+plotMotifScores(raw_scores[2],cols=c("cornflowerblue"),legend.space = 0.1)
+
+
+# Calculate the empirical distribution of scores for the motif you're interested in, in order to calculate the threshold
+NNT_ecdf = motifEcdf(NNT_PWM, organism = "hg19", quick = T)
+threshold = lapply(NNT_ecdf,function(x) log2(quantile(x,0.9975)))
+threshold # 7.534868 
+
+# Plot regions for each sequence with a binding score over the threshold
+plotMotifScores(raw_scores[2],cols=c("darkgoldenrod2"),legend.space = 0.1, cutoff = threshold)
+
+# # Scan promoter sequences to find the number of regions, for each sequence (i.e. promoter of an up-regulated gene), with a binding score over the threshold (number of strong binding sites for PGAM2 in each promoter) 
+n_binding_regions = motifScores(promoters_strings, NNT_PWM, raw.scores = F, cutoff = threshold)
+
+n_binding_regions_df <- as.data.frame(n_binding_regions) 
+n_binding_regions_df$ensembl_gene_id<- rownames(promoter_seq) # n of strong binding sites in each promoter
+n_binding_regions_df <- n_binding_regions_df[,c(2,1)]
+View(n_binding_regions_df)
+
+up_genes_binding_TF <- n_binding_regions_df %>% 
+  subset(NNT > 0)
+# 1093 up-regulated genes over 1252 have strong binding sites for PGAM2 in their promoter regions
+
+gene_symbol <- getBM(attributes=c("ensembl_gene_id","external_gene_name"),
+                 filters=c("ensembl_gene_id"), 
+                 values=up_genes_binding_TF$ensembl_gene_id,
+                 mart = ensembl)
+
+up_genes_binding_TF <- merge(up_genes_binding_TF,gene_symbol,by.x="ensembl_gene_id",by.y="ensembl_gene_id")
+
+up_genes_binding_TF <- up_genes_binding_TF[,c(1,3,2)] 
+up_genes_binding_TF <- up_genes_binding_TF %>% 
+  arrange(desc(NNT))
+
+head(up_genes_binding_TF, 10)
+
+```
+
+
+**934 up-regulated genes out of 1252 have strong binding sites for NNT in their promoter regions**; the table above reports only the first 10.
+
+
+Even in this case, some of them seems to be correlated with cancer development and progression. \
+For example CDK5R1, also known as p35, is the activator of the CDK5. Several studies demonstrated that cyclin-dependent kinase-5 (CDK5) activity with its specific activator protein p35 was important for spontaneous metastasis in various types of carcinomas. In particular, it was shown that there are significant differences between CDK5/p35 expression and degree of differentiation, pathological stage and lymph node metastasis in patients with NSCLC (Liu JL, Wang XY et al, 2010). 
+
+***
+
+# Network Analysis
+Up and down-regulated gene lists were, then, used separately as input for the STRING database to retrieve Protein-Protein interactions (in TSV file format).
+
+* **Up-regulated**
+```{r Network up-regulated genes, message=F, warning=F, prompt=T}
+
+write.table(upDEGs$gene_id, "upDEGs.txt", row.names = F, col.names = F, quote = F)
+
+up_links <- read.delim('upPPI.tsv') 
+up_nodes <- unique(c(up_links$X.node1, up_links$node2))
+
+up_net <- graph_from_data_frame(d=up_links,vertices=up_nodes,directed=FALSE) 
+
+plot(up_net, 
+     edge.width=2,
+     vertex.color="chocolate3",
+     vertex.size=15,
+     vertex.frame.color="darkgray",
+     vertex.label.color="black", 
+     vertex.label.cex=0.3,
+     edge.curved=0.1,main="Complete up-regulated PPI network") 
+
+
+```
+
+**Largest connected component for up-regulated genes**
+```{r LCC up-regulated genes, message=F, warning=F, prompt=T}
+
+up_net_comp <- components(up_net, mode="strong")
+
+length(up_nodes) #total number of nodes in up-regulated network = 1193
+max(up_net_comp$csize) #number of nodes in LCC up-regulated network = 1187
+
+
+up_net_LCC <- induced.subgraph(up_net,which(up_net_comp$membership == which.max(up_net_comp$csize)))
+
+plot(up_net_LCC, 
+     edge.width=1,
+     vertex.color="chocolate3",
+     vertex.size=18,
+     vertex.frame.color="darkgray",
+     vertex.label.color="black", 
+     vertex.label.cex=0.4,
+     edge.curved=0.1,main="Largest connected component in up-regulated genes") 
+
+
+up_LCC_closeness <- closeness(up_net_LCC, vids = V(up_net_LCC), mode = 'all')
+
+Highest_clos_up_node <- up_LCC_closeness[which.max(up_LCC_closeness)]
+Highest_clos_up_node
+
+
+```
+
+The largest connected component for up-regulated genes contains 1187 out of 1193 genes. \
+
+The closeness centrality measure was, then, calculated to identify the gene that can have rapid cascade effects on others. \
+The gene with the highest centrality was GAPDH.  GAPDH has an essential role in glucose metabolism, where the corresponding enzyme converts glyceraldehydes-3-phosphate to 1,3-diphosphoglycerate with reduction of nicotinamide adenine dinucleotide (NAD+) to NADH. In fact GAPDH gene is expressed in all tissue, so to be classically used as housekeeping gene, but it is known to be over expressed in many tumors as compared to normal tissues.
+It has been shown that the levels of GAPDH protein are significantly up-regulated in lung squamous cell carcinoma tissues, compared with the adjacent normal lung tissues (Hao, L., Zhou, X., Liu, S. et al, 2015)
+
+* **down-regulated**
+
+```{r Network down-regulated genes, message=F, warning=F, prompt=T}
+
+write.table(downDEGs$gene_id, "downDEGs.txt", row.names = F, col.names = F, quote = F)
+
+down_links <- read.delim('downPPI.tsv') 
+down_nodes <- unique(c(down_links$X.node1, down_links$node2))
+
+down_net <- graph_from_data_frame(d=down_links,vertices=down_nodes,directed=FALSE) 
+
+plot(down_net, 
+     edge.width=1.5,
+     vertex.color="cyan3",
+     vertex.size=18,
+     vertex.frame.color="darkgray",
+     vertex.label.color="black", 
+     vertex.label.cex=0.3,
+     edge.curved=0.1,main="Complete down-regulated PPI network") 
+
+
+```
+
+
+**Largest connected component for down-regulated genes**
+
+```{r LCC down-regulated genes, message=F, warning=F, prompt=T}
+
+down_net_comp <- components(down_net, mode="strong")
+
+length(down_nodes) #total number of nodes in down-regulated network = 822
+max(down_net_comp$csize) #number of nodes in LCC up-regulated network = 801
+
+
+down_net_LCC <- induced.subgraph(down_net,which(down_net_comp$membership == which.max(down_net_comp$csize)))
+
+plot(down_net_LCC, 
+     edge.width=1.5,
+     vertex.color="cyan3",
+     vertex.size=18,
+     vertex.frame.color="darkgray",
+     vertex.label.color="black", 
+     vertex.label.cex=0.3,
+     edge.curved=0.1,main="Largest connected component in down-regulated genes") 
+
+
+down_LCC_closeness <- closeness(down_net_LCC, vids = V(down_net_LCC), mode = 'all')
+
+Highest_clos_down_node <- down_LCC_closeness[which.max(down_LCC_closeness)]
+Highest_clos_down_node
+
+
+```
+
+The largest connected component for down-regulated genes contains 801 out of 822 genes.
+
+The gene with the highest value of closeness centrality is IL6. Interleukin-6 (IL-6) plays an important role in the neoplastic process through its action on cancer cell adhesion,
+motility, proliferation, tumor-specific antigen expression, and thrombopoiesis.
+However, the role of IL-6 in lung cancer has not been well determined yet. A recent study on mice, however, identified a complex role for IL-6 in lung cancer, preventing tumor induction while enhancing tumor growth. Moreover, they found a correlation between prolonged Il-6 inhibition and tumorigenic effects (Qu Z et al, 2015).
+
+
+***
+
+# REFERENCES
+
+* Folkman J. The role of angiogenesis in tumor growth. Semin Cancer Biol. 1992 Apr;3(2):65-71. PMID: 1378311 \
+* Parker, Amelia L et al. “Microtubules and their role in cellular stress in cancer.” Frontiers in oncology vol. 4 153. 18 Jun. 2014, doi:10.3389/fonc.2014.00153 \
+* Desgrosellier, J. S., & Cheresh, D. A. (2010). Integrins in cancer: biological implications and therapeutic opportunities. Nature reviews. Cancer, 10(1), 9–22. https://doi.org/10.1038/nrc2748 \
+* Su CY, Li JQ, Zhang LL, Wang H, Wang FH, Tao YW, Wang YQ, Guo QR, Li JJ, Liu Y, Yan YY, Zhang JY. The Biological Functions and Clinical Applications of Integrins in Cancers. Front Pharmacol. 2020 Sep 11;11:579068. doi: 10.3389/fphar.2020.579068. PMID: 33041823; PMCID: PMC7522798 \
+* Eymin, B., & Gazzeri, S. (2010). Role of cell cycle regulators in lung carcinogenesis. Cell adhesion & migration, 4(1), 114–123. https://doi.org/10.4161/cam.4.1.10977 \
+* Ward, Nathan P et al. “Nicotinamide nucleotide transhydrogenase regulates mitochondrial metabolism in NSCLC through maintenance of Fe-S protein function.” The Journal of experimental medicine vol. 217,6 (2020): e20191689. doi:10.1084/jem.20191689 \
+* Gong H, Han S, Yao H, Zhao H, Wang Y. AP‑4 predicts poor prognosis in non‑small cell lung cancer. Mol Med Rep. 2014 Jul;10(1):336-40. doi: 10.3892/mmr.2014.2209. Epub 2014 May 2. PMID: 24804973 \
+* Liu JL, Wang XY, Huang BX, Zhu F, Zhang RG, Wu G. Expression of CDK5/p35 in resected patients with non-small cell lung cancer: relation to prognosis. Med Oncol. 2011 Sep;28(3):673-8. doi: 10.1007/s12032-010-9510-7. Epub 2010 Mar 31. PMID: 20354813 \
+* Hao, L., Zhou, X., Liu, S., Sun, M., Song, Y., Du, S., Sun, B., Guo, C., Gong, L., Hu, J., Guan, H. and Shao, S. (2015), Elevated GAPDH expression is associated with the proliferation and invasion of lung and esophageal squamous cell carcinomas. Proteomics, 15: 3087-3100. https://doi.org/10.1002/pmic.201400577 \
+* Qu Z, Sun F, Zhou J, Li L, Shapiro SD, Xiao G. Interleukin-6 Prevents the Initiation but Enhances the Progression of Lung Cancer. Cancer Res. 2015;75(16):3209-3215. doi:10.1158/0008-5472.CAN-14-3042
+
+
